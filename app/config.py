@@ -27,6 +27,8 @@ def default_alert_settings() -> dict[str, object]:
 
 @dataclass(slots=True)
 class AppConfig:
+    provider: str = "github"
+    enabled: bool = True
     scope_type: str = "organization"
     scope: str = ""
     api_url: str = "https://api.github.com"
@@ -38,21 +40,27 @@ class AppConfig:
 class ConfigStore:
     """Persist configuration without ever exposing the token to the browser."""
 
-    def __init__(self, data_dir: Path, secret: str) -> None:
+    def __init__(self, data_dir: Path, secret: str, provider: str = "github") -> None:
+        self.provider = provider
         self.data_dir = data_dir
         self.path = data_dir / "config.json"
         self._lock = threading.RLock()
         digest = hashlib.sha256(secret.encode("utf-8")).digest()
         self._fernet = Fernet(base64.urlsafe_b64encode(digest))
 
+    def _defaults(self) -> AppConfig:
+        if self.provider == "gitea":
+            return AppConfig(provider="gitea", api_url="")
+        return AppConfig(token=os.getenv("GH_TOKEN", ""))
+
     def load(self) -> AppConfig:
         with self._lock:
             if not self.path.exists():
-                return AppConfig(token=os.getenv("GH_TOKEN", ""))
+                return self._defaults()
             try:
                 payload = json.loads(self.path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
-                return AppConfig()
+                return self._defaults()
 
             token = ""
             encrypted = payload.get("token", "")
@@ -73,11 +81,14 @@ class ConfigStore:
                 except (InvalidToken, ValueError, json.JSONDecodeError):
                     pass
 
+            provider = payload.get("provider", "github")
             return AppConfig(
+                provider=provider,
+                enabled=payload.get("enabled", True),
                 scope_type=payload.get("scope_type", "organization"),
                 scope=payload.get("scope", ""),
                 api_url=payload.get("api_url", "https://api.github.com"),
-                token=token or os.getenv("GH_TOKEN", ""),
+                token=token or (os.getenv("GH_TOKEN", "") if provider == "github" and not encrypted else ""),
                 refresh_interval=int(payload.get("refresh_interval", 30)),
                 alerts=alerts,
             )

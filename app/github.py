@@ -30,10 +30,10 @@ class RunnerService:
 
     async def snapshot(self, force: bool = False) -> dict[str, Any]:
         config = self.store.load()
-        if not config.token or not config.scope:
-            raise GitHubAPIError("请先完成 GitHub 连接配置", 409)
+        if not config.enabled or not config.token or not config.scope:
+            raise GitHubAPIError("请先完成 Runner 连接配置", 409)
 
-        cache_key = f"{config.api_url}|{config.scope_type}|{config.scope}"
+        cache_key = f"{config.provider}|{config.api_url}|{config.scope_type}|{config.scope}"
         if not force and self._cache and self._cache_key == cache_key:
             fetched = datetime.fromisoformat(self._cache["fetched_at"])
             age = (datetime.now(timezone.utc) - fetched).total_seconds()
@@ -53,12 +53,19 @@ class RunnerService:
 
     async def _fetch_all(self, config: AppConfig) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         endpoint = self._endpoint(config)
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {config.token}",
-            "X-GitHub-Api-Version": self._api_version(config.api_url),
-            "User-Agent": "runner-beacon/1.0",
-        }
+        gitea = config.provider == "gitea"
+        platform = "Gitea" if gitea else "GitHub"
+        headers = {"User-Agent": "runner-beacon/1.0"}
+        if gitea:
+            headers.update({"Accept": "application/json", "Authorization": f"token {config.token}"})
+            params = {"limit": 50, "disabled": "false"}
+        else:
+            headers.update({
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {config.token}",
+                "X-GitHub-Api-Version": self._api_version(config.api_url),
+            })
+            params = {"per_page": 100}
         runners: list[dict[str, Any]] = []
         rate_limit: dict[str, Any] = {}
 
@@ -67,32 +74,60 @@ class RunnerService:
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
                 for page in range(1, 101):
                     response = await client.get(
-                        endpoint, headers=headers, params={"per_page": 100, "page": page}
+                        endpoint, headers=headers, params={**params, "page": page}
                     )
                     rate_limit = {
                         "remaining": _to_int(response.headers.get("x-ratelimit-remaining")),
                         "limit": _to_int(response.headers.get("x-ratelimit-limit")),
                         "reset": _to_int(response.headers.get("x-ratelimit-reset")),
                     }
-                    if response.status_code >= 400:
-                        self._raise_for_response(response)
-                    batch = response.json().get("runners", [])
+                    if not response.is_success:
+                        self._raise_for_response(response, platform)
+                    payload = response.json()
+                    batch = payload.get("runners") if isinstance(payload, dict) else None
+                    if not isinstance(batch, list):
+                        raise ValueError("Missing runners")
+                    for item in batch:
+                        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                            raise ValueError("Invalid runner")
+                        if gitea and item.get("status") not in ("online", "offline"):
+                            raise ValueError("Invalid Gitea runner status")
+                        for label in item.get("labels") or []:
+                            if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+                                raise ValueError("Invalid runner label")
                     runners.extend(batch)
-                    if len(batch) < 100:
+                    if not batch:
                         break
+                    if gitea:
+                        # Gitea may cap the requested page size at the instance level.
+                        if len(runners) >= payload.get("total_count", len(runners)):
+                            break
+                    elif len(batch) < 100:
+                        break
+                else:
+                    raise GitHubAPIError(f"{platform} Runner 列表超过分页上限")
+        except (ValueError, TypeError, httpx.InvalidURL) as exc:
+            raise GitHubAPIError(f"{platform} 返回的数据格式异常，请检查 API 地址") from exc
         except httpx.TimeoutException as exc:
-            raise GitHubAPIError("连接 GitHub 超时，请检查网络或 API 地址", 504) from exc
+            raise GitHubAPIError(f"连接 {platform} 超时，请检查网络或 API 地址", 504) from exc
         except httpx.RequestError as exc:
-            raise GitHubAPIError("无法连接 GitHub，请检查网络或 API 地址", 502) from exc
+            raise GitHubAPIError(f"无法连接 {platform}，请检查网络或 API 地址", 502) from exc
         return runners, rate_limit
 
     @staticmethod
     def _endpoint(config: AppConfig) -> str:
         base = config.api_url.rstrip("/")
         scope = config.scope.strip().strip("/")
+        if config.provider == "gitea":
+            if config.scope_type == "instance":
+                return f"{base}/admin/actions/runners"
+            if config.scope_type == "user":
+                return f"{base}/user/actions/runners"
+        if not scope:
+            raise GitHubAPIError("请填写作用域", 422)
         if config.scope_type == "organization":
             return f"{base}/orgs/{quote(scope, safe='')}/actions/runners"
-        if config.scope_type == "enterprise":
+        if config.provider == "github" and config.scope_type == "enterprise":
             return f"{base}/enterprises/{quote(scope, safe='')}/actions/runners"
         if config.scope_type == "repository":
             parts = scope.split("/")
@@ -109,16 +144,17 @@ class RunnerService:
         return "2026-03-10" if hostname == "api.github.com" or hostname.endswith(".ghe.com") else "2022-11-28"
 
     @staticmethod
-    def _raise_for_response(response: httpx.Response) -> None:
+    def _raise_for_response(response: httpx.Response, platform: str = "GitHub") -> None:
         messages = {
-            401: "GitHub Token 无效或已过期",
+            401: f"{platform} Token 无效或已过期",
             403: "Token 权限不足或 API 速率已达上限",
-            404: "找不到该作用域，或 Token 无权访问",
+            404: ("请检查 Gitea 的 /api/v1 地址、Runner 接口支持和访问权限"
+                  if platform == "Gitea" else "找不到该作用域，或 Token 无权访问"),
         }
-        message = messages.get(response.status_code, f"GitHub API 返回错误（{response.status_code}）")
+        message = messages.get(response.status_code, f"{platform} API 返回错误（{response.status_code}）")
         # Do not propagate an upstream 401 as our own authentication failure:
         # the browser uses local 401 responses to detect an expired admin session.
-        status_code = 424 if response.status_code == 401 else (response.status_code if response.status_code < 500 else 502)
+        status_code = 424 if response.status_code == 401 else (response.status_code if 400 <= response.status_code < 500 else 502)
         raise GitHubAPIError(message, status_code)
 
     @staticmethod
@@ -126,12 +162,14 @@ class RunnerService:
         raw_runners: list[dict[str, Any]], config: AppConfig, rate_limit: dict[str, Any]
     ) -> dict[str, Any]:
         runners: list[dict[str, Any]] = []
-        labels: dict[str, dict[str, Any]] = {}
         for item in raw_runners:
+            if config.provider == "gitea" and item.get("disabled"):
+                continue
             status = "online" if item.get("status") == "online" else "offline"
             busy = bool(item.get("busy")) and status == "online"
-            item_labels = [label.get("name", "") for label in item.get("labels", []) if label.get("name")]
+            item_labels = [label.get("name", "") for label in (item.get("labels") or []) if label.get("name")]
             runner = {
+                "provider": config.provider,
                 "id": item.get("id"),
                 "name": item.get("name", "未命名 Runner"),
                 "os": item.get("os", "unknown"),
@@ -140,11 +178,25 @@ class RunnerService:
                 "labels": item_labels,
             }
             runners.append(runner)
-            for name in item_labels:
+        return {
+            **RunnerService.summarize(runners),
+            "provider": config.provider,
+            "scope": {"type": config.scope_type, "name": config.scope},
+            "rate_limit": rate_limit,
+            "refresh_interval": config.refresh_interval,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "cached": False,
+        }
+
+    @staticmethod
+    def summarize(runners: list[dict[str, Any]]) -> dict[str, Any]:
+        labels: dict[str, dict[str, Any]] = {}
+        for runner in runners:
+            for name in runner["labels"]:
                 stat = labels.setdefault(name, {"name": name, "total": 0, "online": 0, "busy": 0, "offline": 0})
                 stat["total"] += 1
-                stat[status] += 1
-                if busy:
+                stat[runner["status"]] += 1
+                if runner["busy"]:
                     stat["busy"] += 1
 
         runners.sort(key=lambda runner: (runner["status"] == "offline", not runner["busy"], runner["name"].lower()))
@@ -153,7 +205,6 @@ class RunnerService:
         online = sum(runner["status"] == "online" for runner in runners)
         busy = sum(runner["busy"] for runner in runners)
         return {
-            "scope": {"type": config.scope_type, "name": config.scope},
             "summary": {
                 "total": total,
                 "online": online,
@@ -164,10 +215,6 @@ class RunnerService:
             },
             "labels": label_list,
             "runners": runners,
-            "rate_limit": rate_limit,
-            "refresh_interval": config.refresh_interval,
-            "fetched_at": datetime.now(timezone.utc).isoformat(),
-            "cached": False,
         }
 
 

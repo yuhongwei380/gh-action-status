@@ -1,10 +1,10 @@
 # Runner Beacon
 
-一个轻量的 GitHub Actions self-hosted runner 监控台。它通过 GitHub API 展示 Runner 的在线、空闲、执行中和离线状态，并按 Label 聚合可用容量。
+一个轻量的 GitHub Actions 和 Gitea Actions 自托管 Runner 监控台。它可以同时通过两个平台的 API 展示 Runner 的在线、空闲、执行中和离线状态，并按 Label 聚合可用容量。
 
 ## 功能
 
-- 支持组织、仓库和企业三个 Runner 作用域
+- GitHub 支持组织、仓库和企业，Gitea 支持组织、仓库、实例和当前用户
 - Runner 状态、操作系统、忙闲状态和全部 Labels
 - 公开只读页面无需登录即可查看 Runner、Labels 和状态
 - 支持单选或多选 Labels 筛选，多选时匹配包含全部所选 Labels 的 Runner
@@ -33,30 +33,52 @@
    docker compose up -d --build
    ```
 
-3. 打开 `http://localhost:8000` 即可查看公开状态页。点击右上角设置按钮，使用 `.env` 中的 `ADMIN_PASSWORD` 登录后填写 GitHub Token 和作用域。
+3. 打开 `http://localhost:8000` 即可查看公开状态页。点击右上角设置按钮，使用 `.env` 中的 `ADMIN_PASSWORD` 登录后选择平台并填写 API 地址、访问令牌和作用域。
 
 配置存储在 Docker 命名卷 `runner-beacon-data` 中。修改 `APP_SECRET` 后，已经保存的 Token 将无法解密，需要在网页中重新填写。
 
 ## 钉钉离线告警
 
-管理弹窗分为“连接设置”“告警配置”“忽略告警”三个页签。在钉钉群中添加“自定义机器人”，建议启用“加签”，然后在“告警配置”中填写 Webhook 和 Secret。配置保存在本服务的数据卷中，Webhook、Secret、手机号与 GitHub Token 一样使用 `APP_SECRET` 加密。管理员重新打开设置时会完整回显 Webhook，Secret 仍保持隐藏。
+管理弹窗分为“连接设置”“告警配置”“忽略告警”三个页签。在钉钉群中添加“自定义机器人”，建议启用“加签”，然后在“告警配置”中填写 Webhook 和 Secret。配置保存在本服务的数据卷中，Webhook、Secret、手机号与访问令牌一样使用 `APP_SECRET` 加密。管理员重新打开设置时会完整回显 Webhook，Secret 仍保持隐藏。
+
+在「告警配置 → 通知平台」中勾选 GitHub 和 Gitea，即可让两个平台复用当前渠道的 Webhook 和加签密钥。只需在配置机器人的一侧启用渠道，另一侧无需重复填写。可单独勾选一个平台，也可以分别配置机器人。每个平台同时使用一个渠道，如需改用其他渠道，请先在原渠道取消勾选或停用。旧版渠道默认只通知原平台。
+
+通知标题标注 Runner 所属平台。离线确认时间、恢复通知、人员映射和忽略列表由 Runner 所属平台决定。暂停平台监控不会停用其他平台复用的机器人。
 
 在“忽略告警”页签的下拉框中可搜索并多选 Runner，保存后这些机器不会发送离线告警或恢复通知，仍会正常显示在状态页和容量统计中。忽略列表按 Runner ID 保存，机器改名后仍然有效；取消选择并保存即可恢复监控。已选但不在当前机器列表中的 Runner 会保留在选择中，可手动移除。
 
 人员映射直接在网页管理页面配置：
 
-- `Runner 名称`：与 GitHub 返回的 Runner 机器名精确匹配
+- `Runner 名称`：与平台返回的 Runner 机器名精确匹配
 - `Label`：与 Runner 的任一 Label 精确匹配
 - `@ 手机号`：填写人员钉钉账号绑定的手机号，多个号码用逗号分隔
 - 匹配顺序：Runner 名称规则优先，其次合并所有命中的 Label 规则，均未命中时使用默认人员
 
 服务启动或告警配置变更时，当前 Runner 状态会作为新的基线，不会对已经离线的所有机器集中补发告警。之后检测到 `在线 → 离线`，并持续超过设置的时间，才发送一次离线通知；恢复在线时可发送恢复通知。告警状态保存在数据卷中的 SQLite 数据库，因此重启容器不会重复告警。
 
-“发送测试通知”使用已经保存的配置；新填写或修改 Webhook 后，请先保存再测试。本服务只调用 GitHub 的 Runner 状态读取接口，不会触发 GitHub Actions，也不会向 Runner 下发任务。
+“发送测试通知”使用已经保存的配置；新填写或修改 Webhook 后，请先保存再测试。本服务只调用所选平台的 Runner 状态读取接口，不会触发 Actions，也不会向 Runner 下发任务。
 
 > 公开接口会展示 Runner 机器名和 Labels。请仅部署到允许查看这些信息的网络。Compose 提供的默认密码仅用于首次本地体验；对外部署前务必设置随机的 `ADMIN_PASSWORD` 和 `APP_SECRET`，经 HTTPS 反向代理访问时同时设置 `COOKIE_SECURE=true`。
 
-## Token 权限
+## 同时监控 GitHub 和 Gitea
+
+1. 在「连接设置」的「编辑平台」中选择 GitHub，填写作用域和 Token，勾选「启用此平台的监控和告警检查」，点击「保存当前平台」。
+2. 再打开设置，选择 Gitea，按下文填写并保存。已有连接可直接保留，只需配置另一个平台。一次保存一个平台，切换前请先保存修改。
+3. 状态页汇总所有启用平台的 Runner 和 Labels。右上角显示各平台的作用域和在线数。搜索框可输入 `github` 或 `gitea` 筛选列表。如果一个平台同步失败，页面提示失败原因，并仅汇总成功的平台。
+
+每个平台可配置一个作用域。两个平台分别保存访问令牌、刷新间隔、钉钉设置、人员映射和忽略列表。要暂停某个平台，取消勾选并保存即可。暂停期间保留配置，停止该平台的状态查询和告警检查。
+
+## 接入 Gitea
+
+1. 在管理页面的「连接设置」中选择 Gitea，填写 API 地址，例如 `https://git.example.com/api/v1`。部署在子路径时保留路径，例如 `https://example.com/git/api/v1`。
+2. 选择组织并填写组织名，或选择仓库并填写 `owner/repository`。选择「当前用户」时按令牌所属账号查询。选择「实例」时通过管理员接口查询全站 Runner，结果会展示在公开状态页。
+3. 填写有权读取对应 Runner 列表的 Gitea [个人访问令牌](https://docs.gitea.com/development/api-usage/)，不要填写 Runner 注册令牌。保存后自动刷新。
+
+接口按 [Gitea 1.26 API](https://docs.gitea.com/api/1.26/) 适配。请确认实例提供对应的 `GET .../actions/runners` 接口。已禁用的 Runner 不参与统计和告警。接口缺少操作系统时显示 `unknown`。
+
+旧版单平台配置及告警历史会自动沿用。更换同一平台的 API 地址时需重新输入令牌，保存后清空该平台按 Runner ID 保存的忽略列表。
+
+## GitHub Token 权限
 
 根据 [GitHub 官方 API 文档](https://docs.github.com/en/rest/actions/self-hosted-runners)，不同作用域需要以下只读权限：
 
@@ -94,7 +116,7 @@ pytest -q
 
 - `GET /healthz`：容器健康检查（无需登录）
 - `GET /api/session`：当前登录状态
-- `GET/PUT /api/settings`：读取或保存脱敏配置
-- `POST /api/alerts/test`：发送钉钉测试通知（需管理员登录）
-- `GET /api/runners`：公开的 Runner、Label 与状态快照
+- `GET/PUT /api/settings`：GET 返回两个平台的脱敏配置（`connections`），PUT 仅更新请求体中 `provider` 指定的平台（默认 `github`），`enabled` 控制是否启用监控
+- `POST /api/alerts/test`：通过 `?provider=github` 或 `?provider=gitea` 指定钉钉测试通知的平台（需管理员登录）
+- `GET /api/runners`：公开的 Runner、Label 与状态快照。双平台启用时，`sources` 包含各平台的作用域和统计，`errors` 包含同步失败的平台。使用 `(provider, id)` 区分 Runner
 - `GET /api/runners?force=true`：管理员登录时绕过短期缓存立即刷新；匿名访问仍使用缓存

@@ -52,7 +52,7 @@ function enhanceSelect(select) {
   menu.className = "select-menu";
   menu.setAttribute("role", "listbox");
   menu.hidden = true;
-  const optionButtons = [...select.options].map((option) => {
+  const allButtons = [...select.options].map((option) => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "select-option";
@@ -62,9 +62,12 @@ function enhanceSelect(select) {
     menu.append(button);
     return button;
   });
+  let optionButtons = allButtons;
   wrapper.append(trigger, menu);
 
   function sync() {
+    allButtons.forEach((button, index) => { button.hidden = select.options[index].hidden; });
+    optionButtons = allButtons.filter((button) => !button.hidden);
     const selected = select.options[select.selectedIndex];
     value.textContent = selected?.textContent || "请选择";
     optionButtons.forEach((button) => button.setAttribute("aria-selected", String(button.dataset.value === select.value)));
@@ -151,10 +154,13 @@ async function api(path, options = {}, timeoutMs = 30000) {
     let payload = {};
     try { payload = await response.json(); } catch (_) { /* empty response */ }
     if (response.status === 401 && path !== "/api/login" && payload.code !== "github_api_error") showLogin();
-    if (!response.ok) throw new Error(payload.detail || "请求失败");
+    if (!response.ok) {
+      const detail = Array.isArray(payload.detail) ? payload.detail[0]?.msg : payload.detail;
+      throw new Error(detail || "请求失败");
+    }
     return payload;
   } catch (error) {
-    if (error.name === "AbortError") throw new Error("服务响应超时，请检查容器状态或 GitHub 网络连接");
+    if (error.name === "AbortError") throw new Error("服务响应超时，请检查容器状态或上游网络连接");
     throw error;
   } finally {
     clearTimeout(timer);
@@ -187,19 +193,42 @@ async function initialize() {
 }
 
 async function loadSettings() {
-  state.settings = await api("/api/settings");
-  const settings = state.settings;
+  const response = await api("/api/settings");
+  state.connections = response.connections;
+  showConnection(response.provider);
+}
+
+function platformName(provider) {
+  return provider === "gitea" ? "Gitea" : "GitHub";
+}
+
+function showConnection(provider) {
+  const settings = state.connections[provider];
+  state.settings = settings;
+  $("#settings-title").textContent = platformName(provider) + " 连接设置";
+  $("#settings-error").textContent = "";
+  $("#monitor-enabled").checked = settings.enabled;
+  $("#provider").value = settings.provider;
   $("#scope-type").value = settings.scope_type;
-  $("#scope-input").value = settings.scope;
+  $("#scope-input").value = ["user", "instance"].includes(settings.scope_type) ? "" : settings.scope;
   $("#api-url").value = settings.api_url;
   $("#refresh-interval").value = String(settings.refresh_interval);
   $("#token-input").value = "";
-  $("#token-input").required = !settings.has_token;
-  $("#token-hint").textContent = settings.has_token
-    ? `已保存 Token ${settings.token_hint}；留空表示不修改`
-    : "Token 只会发送到本服务后端";
+  updateProvider();
   const alerts = settings.alerts || {};
   $("#alerts-enabled").checked = Boolean(alerts.enabled);
+  const other = provider === "github" ? "gitea" : "github";
+  const otherChannel = state.connections[other].alerts;
+  const reserved = otherChannel.enabled ? (otherChannel.providers || [other]) : [];
+  for (const box of document.querySelectorAll(".alert-provider")) {
+    box.disabled = reserved.includes(box.value);
+    box.checked = !box.disabled && (alerts.providers || [provider]).includes(box.value);
+  }
+  $("#test-alert-button").textContent = reserved.includes(provider)
+    ? `测试 ${platformName(other)} 共享渠道` : "发送测试通知";
+  $("#channel-hint").textContent = reserved.length
+    ? `${reserved.map(platformName).join("、")} 已使用 ${platformName(other)} 的渠道。要改用本渠道，请先在原渠道取消勾选或停用。`
+    : "离线确认时间、恢复通知、人员映射和忽略列表按 Runner 所属平台设置。";
   $("#dingtalk-webhook").value = alerts.webhook || "";
   $("#dingtalk-secret").value = "";
   $("#offline-after").value = String(alerts.offline_after || 120);
@@ -241,10 +270,16 @@ function closeIgnoredRunnerMenu(restoreFocus = false) {
 }
 
 function renderIgnoredRunners() {
-  const scope = state.snapshot?.scope;
-  const matchesScope = scope?.type === state.settings?.scope_type && scope?.name === state.settings?.scope;
-  const runners = new Map((matchesScope ? state.snapshot.runners : []).map((runner) => [String(runner.id), runner.name]));
-  // Keep saved selections removable even when GitHub no longer returns them.
+  const provider = state.settings?.provider;
+  const source = state.snapshot?.sources?.[provider] || (state.snapshot?.provider === provider ? state.snapshot : null);
+  const matches = source && source.scope.type === state.settings.scope_type && source.scope.name === state.settings.scope;
+  const runners = new Map();
+  if (matches) {
+    for (const runner of state.snapshot.runners) {
+      if (runner.provider === provider) runners.set(String(runner.id), runner.name);
+    }
+  }
+  // Keep saved selections removable even when the provider no longer returns them.
   state.ignoredRunnerIds.forEach((id) => {
     if (!runners.has(id)) runners.set(id, `Runner #${id}（当前列表中不可用）`);
   });
@@ -367,10 +402,10 @@ async function loadRunners(force = false) {
     if (state.settings) renderIgnoredRunners();
     renderDashboard();
     scheduleRefresh(snapshot.refresh_interval);
-    setSyncState("online");
+    setSyncState(Object.keys(snapshot.errors || {}).length ? "partial" : "online");
   } catch (error) {
     setSyncState("error");
-    if (!state.snapshot) showError(error.message);
+    if (!state.snapshot) { showError(error.message); scheduleRefresh(30); }
     else toast(`刷新失败：${error.message}`);
   } finally {
     $("#refresh-button").classList.remove("spinning");
@@ -385,11 +420,12 @@ function scheduleRefresh(seconds) {
 
 function setSyncState(kind) {
   const element = $("#connection-state");
-  element.className = `connection-state ${kind === "online" ? "online" : kind === "error" ? "error" : ""}`;
-  element.querySelector("span").textContent = kind === "online" ? "已连接" : kind === "error" ? "同步异常" : "正在同步";
+  element.className = `connection-state ${kind === "online" ? "online" : ["error", "partial"].includes(kind) ? "error" : ""}`;
+  element.querySelector("span").textContent = kind === "online" ? "已连接" : kind === "partial" ? "部分异常" : kind === "error" ? "同步异常" : "正在同步";
 }
 
 function showError(message) {
+  $("#source-warning").hidden = true;
   $("#dashboard").hidden = true;
   $("#error-state").hidden = false;
   $("#error-message").textContent = message;
@@ -400,7 +436,21 @@ function renderDashboard() {
   const { summary, scope, runners, fetched_at, rate_limit } = state.snapshot;
   $("#error-state").hidden = true;
   $("#dashboard").hidden = false;
-  $("#scope-name").textContent = `${scopeTypeName(scope.type)} · ${scope.name}`;
+  const { provider, sources, errors = {} } = state.snapshot;
+  $(".status-page-link").hidden = provider === "gitea";
+  const warning = $("#source-warning");
+  const failures = Object.entries(errors).map(([name, error]) => `${platformName(name)} 同步失败（${error}）`);
+  warning.hidden = !failures.length;
+  warning.textContent = failures.length ? failures.join(" · ") + "。下方仅统计同步成功的平台。" : "";
+  const scopeTitle = (item) => ["user", "instance"].includes(item.type) ? item.name : `${scopeTypeName(item.type)} · ${item.name}`;
+  $("#scope-name").replaceChildren();
+  for (const [name, source] of Object.entries(sources || { [provider]: {scope, summary} })) {
+    if ($("#scope-name").childNodes.length) $("#scope-name").append(document.createElement("br"));
+    const line = document.createElement("bdi");
+    line.textContent = `${platformName(name)} · ${scopeTitle(source.scope)}` +
+      (sources ? ` · ${source.summary.online}/${source.summary.total} 在线` : "");
+    $("#scope-name").append(line);
+  }
   $("#online-count").textContent = summary.online;
   $("#total-count").textContent = summary.total;
   $("#idle-count").textContent = summary.idle;
@@ -424,7 +474,7 @@ function renderSignalLane(runners) {
   runners.forEach((runner) => {
     const item = document.createElement("i");
     item.className = runner.status === "offline" ? "offline" : runner.busy ? "busy" : "idle";
-    item.title = `${runner.name} · ${statusText(runner)}`;
+    item.title = `${platformName(runner.provider)} · ${runner.name} · ${statusText(runner)}`;
     lane.append(item);
   });
 }
@@ -434,7 +484,7 @@ function renderRunners() {
   const search = $("#runner-search").value.trim().toLowerCase();
   const status = $("#status-filter").value;
   const filtered = state.snapshot.runners.filter((runner) => {
-    const haystack = `${runner.name} ${runner.os} ${runner.labels.join(" ")}`.toLowerCase();
+    const haystack = `${runner.provider} ${runner.name} ${runner.os} ${runner.labels.join(" ")}`.toLowerCase();
     const runnerState = runner.status === "offline" ? "offline" : runner.busy ? "busy" : "idle";
     const matchesLabels = [...state.selectedLabels].every((label) => runner.labels.includes(label));
     return (!search || haystack.includes(search)) && (status === "all" || status === runnerState) && matchesLabels;
@@ -447,6 +497,12 @@ function renderRunners() {
     row.className = `runner-row ${kind}`;
     row.innerHTML = `<td class="runner-name-cell"><div class="runner-name"></div></td><td class="labels-cell"><div class="label-chips"></div></td><td class="status-cell"><span class="status-pill ${kind}"><i></i>${statusText(runner)}</span></td><td class="os-cell"></td><td class="job-cell"><span class="job-state ${kind}">${kind === "busy" ? "作业执行中" : kind === "idle" ? "可接收作业" : "不可用"}</span></td>`;
     row.querySelector(".runner-name").textContent = runner.name;
+    if (state.snapshot.sources) {
+      const source = document.createElement("small");
+      source.className = "settings-intro";
+      source.textContent = platformName(runner.provider);
+      row.querySelector(".runner-name-cell").append(source);
+    }
     row.querySelector(".os-cell").textContent = runner.os;
     const chips = row.querySelector(".label-chips");
     runner.labels.forEach((label) => { const chip = document.createElement("span"); chip.className = "label-chip"; chip.textContent = label; chips.append(chip); });
@@ -509,8 +565,37 @@ function toggleLabelFilter() {
 function statusText(runner) { return runner.status === "offline" ? "离线" : runner.busy ? "执行中" : "空闲"; }
 function scopeTypeName(type) { return ({ organization: "组织", repository: "仓库", enterprise: "企业" })[type] || type; }
 
+function updateTokenHint() {
+  const settings = state.settings;
+  const changed = $("#provider").value !== settings.provider || $("#api-url").value.replace(/\/+$/, "") !== settings.api_url;
+  $("#token-input").required = changed || !settings.has_token;
+  $("#token-hint").textContent = changed && settings.has_token
+    ? "切换连接需重新填写 Token，保存后将清空忽略列表"
+    : settings.has_token ? `已保存 Token ${settings.token_hint}，留空表示不修改` : "请填写个人访问令牌";
+}
+
+function updateProvider() {
+  const gitea = $("#provider").value === "gitea";
+  const scope = $("#scope-type");
+  for (const option of scope.options) {
+    option.hidden = gitea ? option.value === "enterprise" : ["instance", "user"].includes(option.value);
+  }
+  if (scope.selectedOptions[0]?.hidden) scope.value = "organization";
+  scope.customSelectSync?.();
+  $("#api-url").placeholder = gitea ? "https://git.example.com/api/v1" : "https://api.github.com";
+  $("#api-help").textContent = gitea
+    ? "填写含 /api/v1 的地址，例如 https://git.example.com/api/v1。仅统计已启用的 Runner。"
+    : "GitHub Enterprise Server 可填写 https://github.example.com/api/v3";
+  updateTokenHint();
+  updateScopeHelp();
+}
+
 function updateScopeHelp() {
   const type = $("#scope-type").value;
+  const named = !["instance", "user"].includes(type);
+  $("#scope-input").closest("label").hidden = !named;
+  $("#scope-input").disabled = !named;
+  if (!named) return;
   const labels = { organization: ["组织名称", "例如 openai"], repository: ["仓库", "例如 owner/repository"], enterprise: ["企业 slug", "例如 acme-enterprise"] };
   $("#scope-label").textContent = labels[type][0];
   $("#scope-input").placeholder = labels[type][1];
@@ -554,6 +639,8 @@ $("#settings-form").addEventListener("submit", async (event) => {
   }
   const button = event.submitter; button.disabled = true; $("#settings-error").textContent = "";
   const payload = {
+    provider: $("#provider").value,
+    enabled: $("#monitor-enabled").checked,
     scope_type: $("#scope-type").value,
     scope: $("#scope-input").value,
     api_url: $("#api-url").value,
@@ -561,6 +648,7 @@ $("#settings-form").addEventListener("submit", async (event) => {
     refresh_interval: Number($("#refresh-interval").value),
     alerts: {
       enabled: $("#alerts-enabled").checked,
+      providers: [...document.querySelectorAll(".alert-provider:checked")].map((box) => box.value),
       webhook: $("#dingtalk-webhook").value || null,
       secret: $("#dingtalk-secret").value || null,
       offline_after: Number($("#offline-after").value),
@@ -574,7 +662,7 @@ $("#settings-form").addEventListener("submit", async (event) => {
     await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
     $("#settings-dialog").close();
     state.snapshot = null;
-    toast("连接配置已保存，正在测试 GitHub 连接");
+    toast(platformName(payload.provider) + (payload.enabled ? " 已保存，正在刷新" : " 已暂停监控"));
     await loadSettings();
     loadRunners(true);
   } catch (error) { $("#settings-error").textContent = error.message; } finally { button.disabled = false; }
@@ -621,7 +709,7 @@ $("#test-alert-button").addEventListener("click", async (event) => {
   button.disabled = true;
   $("#settings-error").textContent = "";
   try {
-    await api("/api/alerts/test", { method: "POST" }, 15000);
+    await api(`/api/alerts/test?provider=${state.settings.provider}`, { method: "POST" }, 15000);
     toast("钉钉测试通知已发送");
   } catch (error) {
     $("#settings-error").textContent = `${error.message}（请先保存当前钉钉配置）`;
@@ -635,6 +723,8 @@ $("#settings-button").addEventListener("click", openSettings);
 $("#error-action").addEventListener("click", openSettings);
 $("#close-settings").addEventListener("click", () => $("#settings-dialog").close());
 $("#cancel-settings").addEventListener("click", () => $("#settings-dialog").close());
+$("#provider").addEventListener("change", () => showConnection($("#provider").value));
+$("#api-url").addEventListener("input", updateTokenHint);
 $("#scope-type").addEventListener("change", updateScopeHelp);
 $("#runner-search").addEventListener("input", renderRunners);
 $("#status-filter").addEventListener("change", renderRunners);
