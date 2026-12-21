@@ -37,6 +37,29 @@
 
 配置存储在 Docker 命名卷 `runner-beacon-data` 中。修改 `APP_SECRET` 后，已经保存的 Token 将无法解密，需要在网页中重新填写。
 
+### 使用离线镜像升级并保留数据
+
+在原部署目录中操作，沿用原来的 Compose 项目名、`.env` 和 `runner-beacon-data:/data` 挂载。若首次部署时用 `-p` 指定了项目名，以下 Compose 命令也要加上相同的 `-p 项目名`。目录中同时存在 `compose.yaml` 和 `docker-compose.yml` 时，以下命令明确使用 `compose.yaml`。
+
+**升级时不要覆盖 `.env`、更换 `APP_SECRET` 或执行 `docker compose down -v`。** 更换密钥会导致已保存的凭据无法解密，`down -v` 会删除项目数据卷。
+
+将镜像 tar 包放入原部署目录，按实际文件名执行以下命令。确认导入结果包含 `runner-beacon:local` 后再重建容器。
+
+```bash
+docker load -i runner-beacon-platform-tabs.tar
+docker compose -f compose.yaml up -d --force-recreate --no-build --pull never
+```
+
+仅重启旧容器不会切换到新镜像。上述命令使用本地镜像重建容器并在后台启动，不重新构建或拉取镜像。服务会短暂中断。重新挂载原数据卷后，GitHub 和 Gitea 的连接配置、Token、钉钉凭据、人员映射、忽略列表及 SQLite 告警状态都会保留。仅写在容器可写层中的文件会随旧容器一起删除。
+
+升级后检查运行中的容器是否使用新镜像。前两条命令输出的镜像 ID 应一致，服务启动后最后一条命令应显示 `healthy`。
+
+```bash
+docker image inspect runner-beacon:local --format '{{.Id}}'
+docker inspect runner-beacon --format '{{.Image}}'
+docker compose -f compose.yaml ps
+```
+
 ## 钉钉离线告警
 
 管理弹窗分为“连接设置”“告警配置”“忽略告警”三个页签。在钉钉群中添加“自定义机器人”，建议启用“加签”，然后在“告警配置”中填写 Webhook 和 Secret。配置保存在本服务的数据卷中，Webhook、Secret、手机号与访问令牌一样使用 `APP_SECRET` 加密。管理员重新打开设置时会完整回显 Webhook，Secret 仍保持隐藏。
@@ -70,6 +93,19 @@
 
 ## 接入 Gitea
 
+### 第一步：确认 Runner 注册在全局还是组织下
+
+> [!IMPORTANT]
+> **在 Gitea 全局配置中注册的 Runner 选「实例」，在某个组织的设置中注册的 Runner 选「组织」。**
+> 判断时看当初从哪里获取了 Runner 注册令牌。即使某个组织的工作流能使用全局共享 Runner，该组织的 Runner 接口也不会列出这些共享机器。
+
+| Runner 注册令牌的获取位置 | Runner Beacon 作用域类型 | 监控范围 |
+| --- | --- | --- |
+| 站点管理 → Actions → Runners（全局配置） | **实例**，无需填写组织名 | 全站已启用的 Runner，包括全局共享机器和各组织、仓库的机器 |
+| 目标组织 → 设置 → Actions → Runners | **组织**，填写组织 URL 中的名称，如 `acme` | 仅直接注册在该组织下的 Runner |
+
+**已连接却显示 `0/0`？** 如果实例接口返回 11 台，组织接口返回 0 台，且两者都是 HTTP 200，说明查询成功，但该组织没有直接注册的 Runner。要查看这 11 台机器，请在「连接设置 → Gitea」中将「作用域类型」改为「实例」，使用具有 `read:admin` 权限的站点管理员令牌，点击「保存当前平台」。切换前请确认允许在公开状态页展示全站机器名称和 Labels。
+
 ### 生成个人访问令牌（Personal access token）
 
 监控全站 Runner 时，用 **Gitea 站点管理员**账号打开「个人设置 → 应用 → 管理访问令牌 → 生成新的令牌」。
@@ -95,7 +131,7 @@ Gitea 会同时检查[令牌权限](https://docs.gitea.com/development/api-usage
 ### 在 Runner Beacon 中添加 Gitea
 
 1. 点击右上角设置，登录后在「连接设置 → 编辑平台」中选择 Gitea，勾选「启用此平台的监控和告警检查」。
-2. 按上表选择作用域。监控全站时选「实例」，请注意全站启用的 Runner 名称和 Labels 会展示在公开状态页。
+2. 按 Runner 注册位置选择「作用域类型」。**全局注册选「实例」，组织内注册选「组织」**。仓库和当前用户的填写方式见上表。
 3. 在「API 地址」中填写 `https://git.example.com/api/v1`，将域名替换为实际域名。部署在子路径时保留路径，例如 `https://example.com/git/api/v1`。
 4. 在「Personal access token」中粘贴刚生成的令牌，点击「保存当前平台」。状态页会自动刷新，已有 GitHub 连接会保留。
 
