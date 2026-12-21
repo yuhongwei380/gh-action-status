@@ -152,6 +152,8 @@ class RunnerService:
                   if platform == "Gitea" else "找不到该作用域，或 Token 无权访问"),
         }
         message = messages.get(response.status_code, f"{platform} API 返回错误（{response.status_code}）")
+        if platform == "Gitea" and response.status_code == 403:
+            message = _gitea_forbidden(response)
         # Do not propagate an upstream 401 as our own authentication failure:
         # the browser uses local 401 responses to detect an expired admin session.
         status_code = 424 if response.status_code == 401 else (response.status_code if 400 <= response.status_code < 500 else 502)
@@ -216,6 +218,29 @@ class RunnerService:
             "labels": label_list,
             "runners": runners,
         }
+
+
+def _gitea_forbidden(response: httpx.Response) -> str:
+    # The dashboard is public. Never echo upstream messages or granted token scopes.
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    reason = body.get("message") if isinstance(body, dict) else None
+    if isinstance(reason, str):
+        for permission, scope in (
+            ("organization", "组织"), ("repository", "仓库"),
+            ("admin", "实例"), ("user", "当前用户"),
+        ):
+            if f"required=[read:{permission}]" in reason:
+                return f"「{scope}」作用域需要 Token 的 {permission} 可读权限（read:{permission}），请核对作用域和令牌"
+        if "user should be the site admin" in reason:
+            return "实例监控需要站点管理员账号"
+        if "Must be an organization owner" in reason:
+            return "组织监控需要组织所有者或站点管理员账号"
+        if "user should be the owner of the repo" in reason:
+            return "仓库监控需要仓库所有者或站点管理员账号"
+    return "Gitea 拒绝访问（403），请检查令牌权限、账号角色及网关限制"
 
 
 def _to_int(value: str | None) -> int | None:

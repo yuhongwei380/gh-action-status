@@ -9,8 +9,8 @@
     <meta http-equiv="Pragma" content="no-cache">
     <meta http-equiv="Expires" content="0">
     <title>Runner Beacon</title>
-    <link rel="stylesheet" href="/static/styles.css?v=20260830-5">
-    <script src="/static/app.js?v=20261221-3" defer></script>
+    <link rel="stylesheet" href="/static/styles.css?v=20261221-1">
+    <script src="/static/app.js?v=20261221-5" defer></script>
   </head>
   <body>
     <div id="login-view" class="login-view" hidden>
@@ -73,7 +73,11 @@
           当前正在使用默认管理密钥。部署到公网前，请在环境变量中修改 <code>ADMIN_PASSWORD</code> 和 <code>APP_SECRET</code>。
         </div>
 
-        <div id="source-warning" class="notice warning" role="status" hidden></div>
+        <div id="platform-tabs" role="tablist" aria-label="监控平台" hidden>
+          <button type="button" id="tab-github" role="tab" aria-controls="platform-panel" data-platform="github">GitHub <small></small></button>
+          <button type="button" id="tab-gitea" role="tab" aria-controls="platform-panel" data-platform="gitea">Gitea <small></small></button>
+        </div>
+        <div id="platform-panel">
         <section id="loading-state" class="loading-state" aria-live="polite">
           <div class="pulse-grid" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
           <p>正在读取 Runner 心跳…</p>
@@ -110,7 +114,7 @@
                 <label class="search-box">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m16 16 4 4"/></svg>
                   <span class="sr-only">搜索 Runner</span>
-                  <input id="runner-search" type="search" placeholder="搜索平台、名称或 Label" autocomplete="off">
+                  <input id="runner-search" type="search" placeholder="搜索名称或 Label" autocomplete="off">
                 </label>
                 <div id="label-filter" class="label-filter">
                   <button id="label-filter-button" class="filter-trigger" type="button" aria-haspopup="dialog" aria-controls="label-filter-menu" aria-expanded="false">
@@ -145,6 +149,7 @@
           <footer class="footer-meta">
             <span id="last-updated">尚未同步</span><span id="rate-limit"></span>
           </footer>
+        </div>
         </div>
       </main>
     </div>

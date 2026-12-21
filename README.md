@@ -64,15 +64,40 @@
 
 1. 在「连接设置」的「编辑平台」中选择 GitHub，填写作用域和 Token，勾选「启用此平台的监控和告警检查」，点击「保存当前平台」。
 2. 再打开设置，选择 Gitea，按下文填写并保存。已有连接可直接保留，只需配置另一个平台。一次保存一个平台，切换前请先保存修改。
-3. 状态页汇总所有启用平台的 Runner 和 Labels。右上角显示各平台的作用域和在线数。搜索框可输入 `github` 或 `gitea` 筛选列表。如果一个平台同步失败，页面提示失败原因，并仅汇总成功的平台。
+3. 两个平台都启用后，状态页显示 GitHub 和 Gitea 两个标签页。标签上显示各自的在线数和总数，点击即可查看对应平台的 Runner、容量和 Labels。切换时各自保留搜索和筛选条件。同步失败的平台会标记异常，点击可查看原因。仅启用一个平台时直接展示该平台。
 
 每个平台可配置一个作用域。两个平台分别保存访问令牌、刷新间隔、钉钉设置、人员映射和忽略列表。要暂停某个平台，取消勾选并保存即可。暂停期间保留配置，停止该平台的状态查询和告警检查。
 
 ## 接入 Gitea
 
-1. 在管理页面的「连接设置」中选择 Gitea，填写 API 地址，例如 `https://git.example.com/api/v1`。部署在子路径时保留路径，例如 `https://example.com/git/api/v1`。
-2. 选择组织并填写组织名，或选择仓库并填写 `owner/repository`。选择「当前用户」时按令牌所属账号查询。选择「实例」时通过管理员接口查询全站 Runner，结果会展示在公开状态页。
-3. 填写有权读取对应 Runner 列表的 Gitea [个人访问令牌](https://docs.gitea.com/development/api-usage/)，不要填写 Runner 注册令牌。保存后自动刷新。
+### 生成个人访问令牌（Personal access token）
+
+监控全站 Runner 时，用 **Gitea 站点管理员**账号打开「个人设置 → 应用 → 管理访问令牌 → 生成新的令牌」。
+
+1. 在「令牌名称」中填写 `runner-beacon`。
+2. 在「仓库和组织访问权限」中选择「全部（公开、私有和受限）」。
+3. 在权限表中，**只将 `admin` 一行设为「可读」**（`read:admin`）。其余各项保持「无访问权限」，无需选择「读写」。
+4. 生成并复制令牌，稍后填入 Runner Beacon。请勿使用 Runner 注册令牌。
+
+如果只监控特定组织、仓库或当前用户，按下表选择对应的一行即可，无需额外授予 `admin` 权限。涉及私有或受限资源时，不要选择「仅公开」。
+
+| Runner Beacon 作用域 | 设为「可读」的权限项 | 令牌所属账号要求 | 作用域填写示例 |
+| --- | --- | --- | --- |
+| 实例 | `admin`（`read:admin`） | 站点管理员 | 无需填写 |
+| 组织 | `organization`（`read:organization`） | 组织所有者或站点管理员 | `acme` |
+| 仓库 | `repository`（`read:repository`） | 仓库所有者或站点管理员 | `acme/api` |
+| 当前用户 | `user`（`read:user`） | 要监控的用户本人 | 无需填写 |
+
+Gitea 会同时检查[令牌权限](https://docs.gitea.com/development/api-usage/)和[账号角色](https://github.com/go-gitea/gitea/blob/release/v1.26/routers/api/v1/api.go)。遇到 `403` 时，请核对这两项。
+
+例如，`required=[read:organization], token scope=read:admin` 表示当前选择了「组织」，但令牌只有实例管理接口的读取权限。`read:admin` 不包含 `read:organization`。监控单个组织时，请使用具有 `organization` 可读权限的令牌。只有需要监控全站且账号为站点管理员时，才选择「实例」并使用 `read:admin`。
+
+### 在 Runner Beacon 中添加 Gitea
+
+1. 点击右上角设置，登录后在「连接设置 → 编辑平台」中选择 Gitea，勾选「启用此平台的监控和告警检查」。
+2. 按上表选择作用域。监控全站时选「实例」，请注意全站启用的 Runner 名称和 Labels 会展示在公开状态页。
+3. 在「API 地址」中填写 `https://git.example.com/api/v1`，将域名替换为实际域名。部署在子路径时保留路径，例如 `https://example.com/git/api/v1`。
+4. 在「Personal access token」中粘贴刚生成的令牌，点击「保存当前平台」。状态页会自动刷新，已有 GitHub 连接会保留。
 
 接口按 [Gitea 1.26 API](https://docs.gitea.com/api/1.26/) 适配。请确认实例提供对应的 `GET .../actions/runners` 接口。已禁用的 Runner 不参与统计和告警。接口缺少操作系统时显示 `unknown`。
 

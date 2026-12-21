@@ -178,7 +178,7 @@ async def combined_snapshot(monitors: dict[str, PlatformMonitor], force: bool) -
         **RunnerService.summarize([r for snapshot in snapshots.values() for r in snapshot["runners"]]),
         "provider": "all",
         "sources": {
-            name: {key: snapshot[key] for key in ("scope", "summary", "fetched_at", "cached", "rate_limit")}
+            name: {key: snapshot[key] for key in ("scope", "summary", "labels", "fetched_at", "cached", "rate_limit")}
             for name, snapshot in snapshots.items()
         },
         "errors": errors,

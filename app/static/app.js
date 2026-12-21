@@ -1,4 +1,4 @@
-const state = { snapshot: null, settings: null, authenticated: false, selectedLabels: new Set(), ignoredRunnerIds: new Set(), refreshTimer: null, toastTimer: null };
+const state = { snapshot: null, platform: null, view: null, filters: {}, settings: null, authenticated: false, selectedLabels: new Set(), ignoredRunnerIds: new Set(), refreshTimer: null, toastTimer: null };
 const $ = (selector) => document.querySelector(selector);
 const themeStorageKey = "runner-beacon-theme";
 
@@ -195,7 +195,7 @@ async function initialize() {
 async function loadSettings() {
   const response = await api("/api/settings");
   state.connections = response.connections;
-  showConnection(response.provider);
+  showConnection(state.platform || response.provider);
 }
 
 function platformName(provider) {
@@ -400,9 +400,12 @@ async function loadRunners(force = false) {
     const snapshot = await api(`/api/runners${force ? "?force=true" : ""}`, {}, 20000);
     state.snapshot = snapshot;
     if (state.settings) renderIgnoredRunners();
-    renderDashboard();
+    const preferred = state.platform || localStorage.getItem("runner-beacon-platform");
+    const platform = snapshot.sources
+      ? (snapshot.sources[preferred] || snapshot.errors?.[preferred] ? preferred : Object.keys(snapshot.sources)[0])
+      : snapshot.provider;
+    selectPlatform(platform);
     scheduleRefresh(snapshot.refresh_interval);
-    setSyncState(Object.keys(snapshot.errors || {}).length ? "partial" : "online");
   } catch (error) {
     setSyncState("error");
     if (!state.snapshot) { showError(error.message); scheduleRefresh(30); }
@@ -420,37 +423,95 @@ function scheduleRefresh(seconds) {
 
 function setSyncState(kind) {
   const element = $("#connection-state");
-  element.className = `connection-state ${kind === "online" ? "online" : ["error", "partial"].includes(kind) ? "error" : ""}`;
-  element.querySelector("span").textContent = kind === "online" ? "已连接" : kind === "partial" ? "部分异常" : kind === "error" ? "同步异常" : "正在同步";
+  element.className = `connection-state ${kind === "online" ? "online" : kind === "error" ? "error" : ""}`;
+  element.querySelector("span").textContent = kind === "online" ? "已连接" : kind === "error" ? "同步异常" : "正在同步";
 }
 
 function showError(message) {
-  $("#source-warning").hidden = true;
+  $("#scope-name").textContent = "暂无数据";
   $("#dashboard").hidden = true;
   $("#error-state").hidden = false;
   $("#error-message").textContent = message;
   $("#error-action").textContent = message.includes("配置") ? "开始配置" : "检查配置";
 }
 
+const platformTabs = [...document.querySelectorAll("[data-platform]")];
+
+function rememberFilters() {
+  if (!state.platform) return;
+  state.filters[state.platform] = {
+    search: $("#runner-search").value, status: $("#status-filter").value, labels: state.selectedLabels,
+  };
+}
+
+function selectPlatform(provider) {
+  const { sources, errors = {} } = state.snapshot;
+  if (state.platform !== provider) {
+    rememberFilters();
+    state.platform = provider;
+    const filters = state.filters[provider];
+    $("#runner-search").value = filters?.search || "";
+    $("#status-filter").value = filters?.status || "all";
+    $("#status-filter").customSelectSync?.();
+    state.selectedLabels = filters?.labels || new Set();
+    closeLabelFilter();
+  }
+  $("#platform-tabs").hidden = !sources;
+  const panel = $("#platform-panel");
+  if (sources) {
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", `tab-${provider}`);
+    for (const tab of platformTabs) {
+      const name = tab.dataset.platform;
+      const active = name === provider;
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+      const summary = sources[name]?.summary;
+      const badge = tab.querySelector("small");
+      badge.textContent = summary ? `${summary.online}/${summary.total} 在线` : "同步异常";
+      badge.classList.toggle("failed", !summary);
+    }
+  } else {
+    panel.removeAttribute("role");
+    panel.removeAttribute("aria-labelledby");
+  }
+  $(".status-page-link").hidden = provider !== "github";
+  if (errors[provider]) {
+    state.view = null;
+    setSyncState("error");
+    showError(`${platformName(provider)} 同步失败（${errors[provider]}）`);
+    return;
+  }
+  state.view = sources ? {
+    ...sources[provider], runners: state.snapshot.runners.filter((runner) => runner.provider === provider),
+  } : state.snapshot;
+  setSyncState("online");
+  renderDashboard();
+}
+
+function activatePlatform(tab) {
+  const provider = tab.dataset.platform;
+  localStorage.setItem("runner-beacon-platform", provider);
+  selectPlatform(provider);
+  tab.focus();
+}
+
+platformTabs.forEach((tab, index) => {
+  tab.addEventListener("click", () => activatePlatform(tab));
+  tab.addEventListener("keydown", (event) => {
+    if (!["Home", "End", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === "Home" ? 0 : event.key === "End" ? 1 : 1 - index;
+    activatePlatform(platformTabs[next]);
+  });
+});
+
 function renderDashboard() {
-  const { summary, scope, runners, fetched_at, rate_limit } = state.snapshot;
+  const { summary, scope, runners, fetched_at, rate_limit, labels, cached } = state.view;
   $("#error-state").hidden = true;
   $("#dashboard").hidden = false;
-  const { provider, sources, errors = {} } = state.snapshot;
-  $(".status-page-link").hidden = provider === "gitea";
-  const warning = $("#source-warning");
-  const failures = Object.entries(errors).map(([name, error]) => `${platformName(name)} 同步失败（${error}）`);
-  warning.hidden = !failures.length;
-  warning.textContent = failures.length ? failures.join(" · ") + "。下方仅统计同步成功的平台。" : "";
-  const scopeTitle = (item) => ["user", "instance"].includes(item.type) ? item.name : `${scopeTypeName(item.type)} · ${item.name}`;
-  $("#scope-name").replaceChildren();
-  for (const [name, source] of Object.entries(sources || { [provider]: {scope, summary} })) {
-    if ($("#scope-name").childNodes.length) $("#scope-name").append(document.createElement("br"));
-    const line = document.createElement("bdi");
-    line.textContent = `${platformName(name)} · ${scopeTitle(source.scope)}` +
-      (sources ? ` · ${source.summary.online}/${source.summary.total} 在线` : "");
-    $("#scope-name").append(line);
-  }
+  const title = ["user", "instance"].includes(scope.type) ? scope.name : `${scopeTypeName(scope.type)} · ${scope.name}`;
+  $("#scope-name").textContent = `${platformName(state.platform)} · ${title}`;
   $("#online-count").textContent = summary.online;
   $("#total-count").textContent = summary.total;
   $("#idle-count").textContent = summary.idle;
@@ -458,10 +519,10 @@ function renderDashboard() {
   $("#offline-count").textContent = summary.offline;
   $("#utilization-count").textContent = summary.utilization;
   renderSignalLane(runners);
-  renderLabelFilter(state.snapshot.labels);
+  renderLabelFilter(labels);
   renderRunners();
   const fetched = new Date(fetched_at);
-  $("#last-updated").textContent = `更新于 ${new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(fetched)}${state.snapshot.cached ? " · 缓存" : ""}`;
+  $("#last-updated").textContent = `更新于 ${new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(fetched)}${cached ? " · 缓存" : ""}`;
   $("#rate-limit").textContent = rate_limit.remaining == null ? "" : `API 配额 ${rate_limit.remaining} / ${rate_limit.limit}`;
 }
 
@@ -480,11 +541,11 @@ function renderSignalLane(runners) {
 }
 
 function renderRunners() {
-  if (!state.snapshot) return;
+  if (!state.view) return;
   const search = $("#runner-search").value.trim().toLowerCase();
   const status = $("#status-filter").value;
-  const filtered = state.snapshot.runners.filter((runner) => {
-    const haystack = `${runner.provider} ${runner.name} ${runner.os} ${runner.labels.join(" ")}`.toLowerCase();
+  const filtered = state.view.runners.filter((runner) => {
+    const haystack = `${runner.name} ${runner.os} ${runner.labels.join(" ")}`.toLowerCase();
     const runnerState = runner.status === "offline" ? "offline" : runner.busy ? "busy" : "idle";
     const matchesLabels = [...state.selectedLabels].every((label) => runner.labels.includes(label));
     return (!search || haystack.includes(search)) && (status === "all" || status === runnerState) && matchesLabels;
@@ -497,12 +558,6 @@ function renderRunners() {
     row.className = `runner-row ${kind}`;
     row.innerHTML = `<td class="runner-name-cell"><div class="runner-name"></div></td><td class="labels-cell"><div class="label-chips"></div></td><td class="status-cell"><span class="status-pill ${kind}"><i></i>${statusText(runner)}</span></td><td class="os-cell"></td><td class="job-cell"><span class="job-state ${kind}">${kind === "busy" ? "作业执行中" : kind === "idle" ? "可接收作业" : "不可用"}</span></td>`;
     row.querySelector(".runner-name").textContent = runner.name;
-    if (state.snapshot.sources) {
-      const source = document.createElement("small");
-      source.className = "settings-intro";
-      source.textContent = platformName(runner.provider);
-      row.querySelector(".runner-name-cell").append(source);
-    }
     row.querySelector(".os-cell").textContent = runner.os;
     const chips = row.querySelector(".label-chips");
     runner.labels.forEach((label) => { const chip = document.createElement("span"); chip.className = "label-chip"; chip.textContent = label; chips.append(chip); });
@@ -661,7 +716,12 @@ $("#settings-form").addEventListener("submit", async (event) => {
   try {
     await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
     $("#settings-dialog").close();
+    rememberFilters();
+    state.platform = null;
     state.snapshot = null;
+    state.view = null;
+    $("#platform-tabs").hidden = true;
+    if (payload.enabled) localStorage.setItem("runner-beacon-platform", payload.provider);
     toast(platformName(payload.provider) + (payload.enabled ? " 已保存，正在刷新" : " 已暂停监控"));
     await loadSettings();
     loadRunners(true);
@@ -749,7 +809,6 @@ $("#logout-button").addEventListener("click", async () => {
   showApp(false);
   toast("已退出管理员设置，公开状态页仍可查看");
 });
-$("#settings-dialog").addEventListener("click", (event) => { if (event.target === $("#settings-dialog")) $("#settings-dialog").close(); });
 
 enhanceAllSelects();
 initialize();

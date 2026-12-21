@@ -41,6 +41,8 @@ def test_dual_dashboard_restart_partial_failure_and_pause(tmp_path, monkeypatch)
         assert result["summary"] == dict(total=2, online=2, busy=1, idle=1, offline=0, utilization=50)
         assert set(result["sources"]) == {"github", "gitea"}
         assert result["refresh_interval"] == 15
+        assert result["sources"]["github"]["labels"] == [dict(name="gpu", total=1, online=1, busy=1, offline=0)]
+        assert result["sources"]["gitea"]["labels"] == [dict(name="gpu", total=1, online=1, busy=0, offline=0)]
         assert result["labels"] == [dict(name="gpu", total=2, online=2, busy=1, offline=0)]
         assert {(r["provider"], r["id"]) for r in result["runners"]} == {("github", 7), ("gitea", 7)}
         assert "private" not in str(result) and "api_url" not in str(result)

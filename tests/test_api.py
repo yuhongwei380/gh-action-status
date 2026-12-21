@@ -13,7 +13,7 @@ def test_auth_and_settings_flow(tmp_path, monkeypatch):
         assert client.get("/healthz").status_code == 200
         page = client.get("/")
         assert page.headers["cache-control"] == "no-store, max-age=0"
-        assert "styles.css?v=20260830-5" in page.text
+        assert "styles.css?v=20261221-1" in page.text
         assert "cdn-font.hyperos.mi.com" not in page.text
         assert "style-src 'self'" in page.headers["content-security-policy"]
         assert "font-src 'self'" in page.headers["content-security-policy"]
