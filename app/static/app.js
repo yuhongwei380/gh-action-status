@@ -1,4 +1,4 @@
-const state = { snapshot: null, settings: null, authenticated: false, selectedLabels: new Set(), ignoredRunnerIds: new Set(), refreshTimer: null, toastTimer: null };
+const state = { snapshot: null, platform: null, view: null, filters: {}, settings: null, authenticated: false, selectedLabels: new Set(), ignoredRunnerIds: new Set(), refreshTimer: null, toastTimer: null };
 const $ = (selector) => document.querySelector(selector);
 const themeStorageKey = "runner-beacon-theme";
 
@@ -52,7 +52,7 @@ function enhanceSelect(select) {
   menu.className = "select-menu";
   menu.setAttribute("role", "listbox");
   menu.hidden = true;
-  const optionButtons = [...select.options].map((option) => {
+  const allButtons = [...select.options].map((option) => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "select-option";
@@ -62,9 +62,12 @@ function enhanceSelect(select) {
     menu.append(button);
     return button;
   });
+  let optionButtons = allButtons;
   wrapper.append(trigger, menu);
 
   function sync() {
+    allButtons.forEach((button, index) => { button.hidden = select.options[index].hidden; });
+    optionButtons = allButtons.filter((button) => !button.hidden);
     const selected = select.options[select.selectedIndex];
     value.textContent = selected?.textContent || "请选择";
     optionButtons.forEach((button) => button.setAttribute("aria-selected", String(button.dataset.value === select.value)));
@@ -151,10 +154,13 @@ async function api(path, options = {}, timeoutMs = 30000) {
     let payload = {};
     try { payload = await response.json(); } catch (_) { /* empty response */ }
     if (response.status === 401 && path !== "/api/login" && payload.code !== "github_api_error") showLogin();
-    if (!response.ok) throw new Error(payload.detail || "请求失败");
+    if (!response.ok) {
+      const detail = Array.isArray(payload.detail) ? payload.detail[0]?.msg : payload.detail;
+      throw new Error(detail || "请求失败");
+    }
     return payload;
   } catch (error) {
-    if (error.name === "AbortError") throw new Error("服务响应超时，请检查容器状态或 GitHub 网络连接");
+    if (error.name === "AbortError") throw new Error("服务响应超时，请检查容器状态或上游网络连接");
     throw error;
   } finally {
     clearTimeout(timer);
@@ -187,19 +193,42 @@ async function initialize() {
 }
 
 async function loadSettings() {
-  state.settings = await api("/api/settings");
-  const settings = state.settings;
+  const response = await api("/api/settings");
+  state.connections = response.connections;
+  showConnection(state.platform || response.provider);
+}
+
+function platformName(provider) {
+  return provider === "gitea" ? "Gitea" : "GitHub";
+}
+
+function showConnection(provider) {
+  const settings = state.connections[provider];
+  state.settings = settings;
+  $("#settings-title").textContent = platformName(provider) + " 连接设置";
+  $("#settings-error").textContent = "";
+  $("#monitor-enabled").checked = settings.enabled;
+  $("#provider").value = settings.provider;
   $("#scope-type").value = settings.scope_type;
-  $("#scope-input").value = settings.scope;
+  $("#scope-input").value = ["user", "instance"].includes(settings.scope_type) ? "" : settings.scope;
   $("#api-url").value = settings.api_url;
   $("#refresh-interval").value = String(settings.refresh_interval);
   $("#token-input").value = "";
-  $("#token-input").required = !settings.has_token;
-  $("#token-hint").textContent = settings.has_token
-    ? `已保存 Token ${settings.token_hint}；留空表示不修改`
-    : "Token 只会发送到本服务后端";
+  updateProvider();
   const alerts = settings.alerts || {};
   $("#alerts-enabled").checked = Boolean(alerts.enabled);
+  const other = provider === "github" ? "gitea" : "github";
+  const otherChannel = state.connections[other].alerts;
+  const reserved = otherChannel.enabled ? (otherChannel.providers || [other]) : [];
+  for (const box of document.querySelectorAll(".alert-provider")) {
+    box.disabled = reserved.includes(box.value);
+    box.checked = !box.disabled && (alerts.providers || [provider]).includes(box.value);
+  }
+  $("#test-alert-button").textContent = reserved.includes(provider)
+    ? `测试 ${platformName(other)} 共享渠道` : "发送测试通知";
+  $("#channel-hint").textContent = reserved.length
+    ? `${reserved.map(platformName).join("、")} 已使用 ${platformName(other)} 的渠道。要改用本渠道，请先在原渠道取消勾选或停用。`
+    : "离线确认时间、恢复通知、人员映射和忽略列表按 Runner 所属平台设置。";
   $("#dingtalk-webhook").value = alerts.webhook || "";
   $("#dingtalk-secret").value = "";
   $("#offline-after").value = String(alerts.offline_after || 120);
@@ -241,10 +270,16 @@ function closeIgnoredRunnerMenu(restoreFocus = false) {
 }
 
 function renderIgnoredRunners() {
-  const scope = state.snapshot?.scope;
-  const matchesScope = scope?.type === state.settings?.scope_type && scope?.name === state.settings?.scope;
-  const runners = new Map((matchesScope ? state.snapshot.runners : []).map((runner) => [String(runner.id), runner.name]));
-  // Keep saved selections removable even when GitHub no longer returns them.
+  const provider = state.settings?.provider;
+  const source = state.snapshot?.sources?.[provider] || (state.snapshot?.provider === provider ? state.snapshot : null);
+  const matches = source && source.scope.type === state.settings.scope_type && source.scope.name === state.settings.scope;
+  const runners = new Map();
+  if (matches) {
+    for (const runner of state.snapshot.runners) {
+      if (runner.provider === provider) runners.set(String(runner.id), runner.name);
+    }
+  }
+  // Keep saved selections removable even when the provider no longer returns them.
   state.ignoredRunnerIds.forEach((id) => {
     if (!runners.has(id)) runners.set(id, `Runner #${id}（当前列表中不可用）`);
   });
@@ -365,12 +400,15 @@ async function loadRunners(force = false) {
     const snapshot = await api(`/api/runners${force ? "?force=true" : ""}`, {}, 20000);
     state.snapshot = snapshot;
     if (state.settings) renderIgnoredRunners();
-    renderDashboard();
+    const preferred = state.platform || localStorage.getItem("runner-beacon-platform");
+    const platform = snapshot.sources
+      ? (snapshot.sources[preferred] || snapshot.errors?.[preferred] ? preferred : Object.keys(snapshot.sources)[0])
+      : snapshot.provider;
+    selectPlatform(platform);
     scheduleRefresh(snapshot.refresh_interval);
-    setSyncState("online");
   } catch (error) {
     setSyncState("error");
-    if (!state.snapshot) showError(error.message);
+    if (!state.snapshot) { showError(error.message); scheduleRefresh(30); }
     else toast(`刷新失败：${error.message}`);
   } finally {
     $("#refresh-button").classList.remove("spinning");
@@ -390,17 +428,90 @@ function setSyncState(kind) {
 }
 
 function showError(message) {
+  $("#scope-name").textContent = "暂无数据";
   $("#dashboard").hidden = true;
   $("#error-state").hidden = false;
   $("#error-message").textContent = message;
   $("#error-action").textContent = message.includes("配置") ? "开始配置" : "检查配置";
 }
 
+const platformTabs = [...document.querySelectorAll("[data-platform]")];
+
+function rememberFilters() {
+  if (!state.platform) return;
+  state.filters[state.platform] = {
+    search: $("#runner-search").value, status: $("#status-filter").value, labels: state.selectedLabels,
+  };
+}
+
+function selectPlatform(provider) {
+  const { sources, errors = {} } = state.snapshot;
+  if (state.platform !== provider) {
+    rememberFilters();
+    state.platform = provider;
+    const filters = state.filters[provider];
+    $("#runner-search").value = filters?.search || "";
+    $("#status-filter").value = filters?.status || "all";
+    $("#status-filter").customSelectSync?.();
+    state.selectedLabels = filters?.labels || new Set();
+    closeLabelFilter();
+  }
+  $("#platform-tabs").hidden = !sources;
+  const panel = $("#platform-panel");
+  if (sources) {
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", `tab-${provider}`);
+    for (const tab of platformTabs) {
+      const name = tab.dataset.platform;
+      const active = name === provider;
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+      const summary = sources[name]?.summary;
+      const badge = tab.querySelector("small");
+      badge.textContent = summary ? `${summary.online}/${summary.total} 在线` : "同步异常";
+      badge.classList.toggle("failed", !summary);
+    }
+  } else {
+    panel.removeAttribute("role");
+    panel.removeAttribute("aria-labelledby");
+  }
+  $(".status-page-link").hidden = provider !== "github";
+  if (errors[provider]) {
+    state.view = null;
+    setSyncState("error");
+    showError(`${platformName(provider)} 同步失败（${errors[provider]}）`);
+    return;
+  }
+  state.view = sources ? {
+    ...sources[provider], runners: state.snapshot.runners.filter((runner) => runner.provider === provider),
+  } : state.snapshot;
+  setSyncState("online");
+  renderDashboard();
+}
+
+function activatePlatform(tab) {
+  const provider = tab.dataset.platform;
+  localStorage.setItem("runner-beacon-platform", provider);
+  selectPlatform(provider);
+  tab.focus();
+}
+
+platformTabs.forEach((tab, index) => {
+  tab.addEventListener("click", () => activatePlatform(tab));
+  tab.addEventListener("keydown", (event) => {
+    if (!["Home", "End", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === "Home" ? 0 : event.key === "End" ? 1 : 1 - index;
+    activatePlatform(platformTabs[next]);
+  });
+});
+
 function renderDashboard() {
-  const { summary, scope, runners, fetched_at, rate_limit } = state.snapshot;
+  const { summary, scope, runners, fetched_at, rate_limit, labels, cached } = state.view;
   $("#error-state").hidden = true;
   $("#dashboard").hidden = false;
-  $("#scope-name").textContent = `${scopeTypeName(scope.type)} · ${scope.name}`;
+  const title = ["user", "instance"].includes(scope.type) ? scope.name : `${scopeTypeName(scope.type)} · ${scope.name}`;
+  $("#scope-name").textContent = `${platformName(state.platform)} · ${title}`;
   $("#online-count").textContent = summary.online;
   $("#total-count").textContent = summary.total;
   $("#idle-count").textContent = summary.idle;
@@ -408,10 +519,10 @@ function renderDashboard() {
   $("#offline-count").textContent = summary.offline;
   $("#utilization-count").textContent = summary.utilization;
   renderSignalLane(runners);
-  renderLabelFilter(state.snapshot.labels);
+  renderLabelFilter(labels);
   renderRunners();
   const fetched = new Date(fetched_at);
-  $("#last-updated").textContent = `更新于 ${new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(fetched)}${state.snapshot.cached ? " · 缓存" : ""}`;
+  $("#last-updated").textContent = `更新于 ${new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(fetched)}${cached ? " · 缓存" : ""}`;
   $("#rate-limit").textContent = rate_limit.remaining == null ? "" : `API 配额 ${rate_limit.remaining} / ${rate_limit.limit}`;
 }
 
@@ -424,16 +535,16 @@ function renderSignalLane(runners) {
   runners.forEach((runner) => {
     const item = document.createElement("i");
     item.className = runner.status === "offline" ? "offline" : runner.busy ? "busy" : "idle";
-    item.title = `${runner.name} · ${statusText(runner)}`;
+    item.title = `${platformName(runner.provider)} · ${runner.name} · ${statusText(runner)}`;
     lane.append(item);
   });
 }
 
 function renderRunners() {
-  if (!state.snapshot) return;
+  if (!state.view) return;
   const search = $("#runner-search").value.trim().toLowerCase();
   const status = $("#status-filter").value;
-  const filtered = state.snapshot.runners.filter((runner) => {
+  const filtered = state.view.runners.filter((runner) => {
     const haystack = `${runner.name} ${runner.os} ${runner.labels.join(" ")}`.toLowerCase();
     const runnerState = runner.status === "offline" ? "offline" : runner.busy ? "busy" : "idle";
     const matchesLabels = [...state.selectedLabels].every((label) => runner.labels.includes(label));
@@ -509,8 +620,37 @@ function toggleLabelFilter() {
 function statusText(runner) { return runner.status === "offline" ? "离线" : runner.busy ? "执行中" : "空闲"; }
 function scopeTypeName(type) { return ({ organization: "组织", repository: "仓库", enterprise: "企业" })[type] || type; }
 
+function updateTokenHint() {
+  const settings = state.settings;
+  const changed = $("#provider").value !== settings.provider || $("#api-url").value.replace(/\/+$/, "") !== settings.api_url;
+  $("#token-input").required = changed || !settings.has_token;
+  $("#token-hint").textContent = changed && settings.has_token
+    ? "切换连接需重新填写 Token，保存后将清空忽略列表"
+    : settings.has_token ? `已保存 Token ${settings.token_hint}，留空表示不修改` : "请填写个人访问令牌";
+}
+
+function updateProvider() {
+  const gitea = $("#provider").value === "gitea";
+  const scope = $("#scope-type");
+  for (const option of scope.options) {
+    option.hidden = gitea ? option.value === "enterprise" : ["instance", "user"].includes(option.value);
+  }
+  if (scope.selectedOptions[0]?.hidden) scope.value = "organization";
+  scope.customSelectSync?.();
+  $("#api-url").placeholder = gitea ? "https://git.example.com/api/v1" : "https://api.github.com";
+  $("#api-help").textContent = gitea
+    ? "填写含 /api/v1 的地址，例如 https://git.example.com/api/v1。仅统计已启用的 Runner。"
+    : "GitHub Enterprise Server 可填写 https://github.example.com/api/v3";
+  updateTokenHint();
+  updateScopeHelp();
+}
+
 function updateScopeHelp() {
   const type = $("#scope-type").value;
+  const named = !["instance", "user"].includes(type);
+  $("#scope-input").closest("label").hidden = !named;
+  $("#scope-input").disabled = !named;
+  if (!named) return;
   const labels = { organization: ["组织名称", "例如 openai"], repository: ["仓库", "例如 owner/repository"], enterprise: ["企业 slug", "例如 acme-enterprise"] };
   $("#scope-label").textContent = labels[type][0];
   $("#scope-input").placeholder = labels[type][1];
@@ -554,6 +694,8 @@ $("#settings-form").addEventListener("submit", async (event) => {
   }
   const button = event.submitter; button.disabled = true; $("#settings-error").textContent = "";
   const payload = {
+    provider: $("#provider").value,
+    enabled: $("#monitor-enabled").checked,
     scope_type: $("#scope-type").value,
     scope: $("#scope-input").value,
     api_url: $("#api-url").value,
@@ -561,6 +703,7 @@ $("#settings-form").addEventListener("submit", async (event) => {
     refresh_interval: Number($("#refresh-interval").value),
     alerts: {
       enabled: $("#alerts-enabled").checked,
+      providers: [...document.querySelectorAll(".alert-provider:checked")].map((box) => box.value),
       webhook: $("#dingtalk-webhook").value || null,
       secret: $("#dingtalk-secret").value || null,
       offline_after: Number($("#offline-after").value),
@@ -573,8 +716,13 @@ $("#settings-form").addEventListener("submit", async (event) => {
   try {
     await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
     $("#settings-dialog").close();
+    rememberFilters();
+    state.platform = null;
     state.snapshot = null;
-    toast("连接配置已保存，正在测试 GitHub 连接");
+    state.view = null;
+    $("#platform-tabs").hidden = true;
+    if (payload.enabled) localStorage.setItem("runner-beacon-platform", payload.provider);
+    toast(platformName(payload.provider) + (payload.enabled ? " 已保存，正在刷新" : " 已暂停监控"));
     await loadSettings();
     loadRunners(true);
   } catch (error) { $("#settings-error").textContent = error.message; } finally { button.disabled = false; }
@@ -621,7 +769,7 @@ $("#test-alert-button").addEventListener("click", async (event) => {
   button.disabled = true;
   $("#settings-error").textContent = "";
   try {
-    await api("/api/alerts/test", { method: "POST" }, 15000);
+    await api(`/api/alerts/test?provider=${state.settings.provider}`, { method: "POST" }, 15000);
     toast("钉钉测试通知已发送");
   } catch (error) {
     $("#settings-error").textContent = `${error.message}（请先保存当前钉钉配置）`;
@@ -635,6 +783,8 @@ $("#settings-button").addEventListener("click", openSettings);
 $("#error-action").addEventListener("click", openSettings);
 $("#close-settings").addEventListener("click", () => $("#settings-dialog").close());
 $("#cancel-settings").addEventListener("click", () => $("#settings-dialog").close());
+$("#provider").addEventListener("change", () => showConnection($("#provider").value));
+$("#api-url").addEventListener("input", updateTokenHint);
 $("#scope-type").addEventListener("change", updateScopeHelp);
 $("#runner-search").addEventListener("input", renderRunners);
 $("#status-filter").addEventListener("change", renderRunners);
@@ -659,7 +809,6 @@ $("#logout-button").addEventListener("click", async () => {
   showApp(false);
   toast("已退出管理员设置，公开状态页仍可查看");
 });
-$("#settings-dialog").addEventListener("click", (event) => { if (event.target === $("#settings-dialog")) $("#settings-dialog").close(); });
 
 enhanceAllSelects();
 initialize();

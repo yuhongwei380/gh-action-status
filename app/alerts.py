@@ -12,12 +12,12 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 
-from .config import AppConfig, ConfigStore
+from .config import AppConfig
 from .github import GitHubAPIError, RunnerService
 
 LOGGER = logging.getLogger(__name__)
@@ -275,7 +275,8 @@ class AlertEngine:
         mentions = self.resolve_mentions(name, labels, config.alerts)
         label_text = ", ".join(labels) if labels else "无"
         status_text = "已恢复在线" if recovered else "已离线"
-        title = f"Runner {status_text}：{name}"
+        platform = "Gitea" if config.provider == "gitea" else "GitHub"
+        title = f"[{platform}] Runner {status_text}：{name}"
         text = (
             f"### {title}\n\n"
             f"- **Runner：** {name}\n"
@@ -289,20 +290,21 @@ class AlertEngine:
 
 
 async def monitor_loop(
-    store: ConfigStore,
+    load_config: Callable[[], AppConfig],
     runners: RunnerService,
     engine: AlertEngine,
     wake_event: asyncio.Event,
 ) -> None:
     while True:
-        config = store.load()
+        config = load_config()
         alerts = config.alerts
-        if alerts.get("enabled") and alerts.get("webhook") and config.token and config.scope:
+        if config.enabled and alerts.get("enabled") and alerts.get("webhook") and config.token and config.scope:
             try:
                 snapshot = await runners.snapshot(force=True)
-                await engine.process_snapshot(snapshot, config)
+                if not wake_event.is_set():
+                    await engine.process_snapshot(snapshot, config)
             except (GitHubAPIError, NotificationError, OSError, sqlite3.Error) as exc:
-                LOGGER.warning("Runner alert monitor cycle failed: %s", exc)
+                LOGGER.warning("%s alert monitor cycle failed: %s", config.provider, exc)
         # A short offline threshold must also shorten the monitor interval;
         # otherwise a 10-second setting could still wait for a 30-second refresh.
         offline_after = int(alerts.get("offline_after", 120))

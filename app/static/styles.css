@@ -173,6 +173,21 @@ select { appearance: none; padding-right: 34px; background-image: linear-gradien
 .page-heading { display: flex; align-items: end; justify-content: space-between; gap: 24px; margin-bottom: 36px; }
 .page-heading h1 { margin: 0; font-size: 34px; line-height: 1.15; letter-spacing: -.035em; }
 .page-description { margin: 10px 0 0; color: var(--ink-secondary); font-size: 15px; line-height: 1.55; }
+#platform-tabs { display: flex; gap: 8px; margin: 0 0 20px; border-bottom: 1px solid var(--steel-line); }
+#platform-tabs button {
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  min-height: 44px; padding: 0 clamp(8px, 3vw, 22px); margin-bottom: -1px;
+  background: transparent; border: 0; border-bottom: 2px solid transparent;
+  color: var(--ink-secondary); font: 650 15px var(--font-data); cursor: pointer;
+}
+#platform-tabs button:hover { background: var(--rack-deep); }
+#platform-tabs button[aria-selected="true"] { color: var(--signal-green); border-color: currentColor; }
+#platform-tabs small { padding: 3px 7px; border-radius: 6px; background: var(--rack-raised); font-size: 12px; font-variant-numeric: tabular-nums; }
+#platform-tabs [aria-selected="true"] small { background: var(--signal-green-soft); }
+#platform-tabs small.failed { color: var(--alarm-red); }
+@media (max-width: 520px) {
+  #platform-tabs button { flex: 1; gap: 6px; padding: 0 4px; }
+}
 .scope-block { text-align: right; }
 .scope-block span { display: block; margin-bottom: 5px; color: var(--ink-tertiary); font-size: 11px; }
 .scope-block strong { font: 550 13px/1.2 var(--font-data); }
