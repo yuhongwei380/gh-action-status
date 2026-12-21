@@ -181,3 +181,7 @@ pytest -q
 - `POST /api/alerts/test`：通过 `?provider=github` 或 `?provider=gitea` 指定钉钉测试通知的平台（需管理员登录）
 - `GET /api/runners`：公开的 Runner、Label 与状态快照。双平台启用时，`sources` 包含各平台的作用域和统计，`errors` 包含同步失败的平台。使用 `(provider, id)` 区分 Runner
 - `GET /api/runners?force=true`：管理员登录时绕过短期缓存立即刷新；匿名访问仍使用缓存
+
+## 许可证
+
+Runner Beacon 的原创代码和文档采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)，SPDX 标识为 `LicenseRef-MITNC-1.0`。使用和分发时请遵守许可原文中的排除条款及通知保留要求。第三方依赖和字体沿用各自的许可条款。
